@@ -64,6 +64,14 @@ while [[ $# -gt 0 ]]; do
       OBI_EXCLUDE_EXE="$2"
       shift 2
       ;;
+    --obi-context-propagation)
+      OBI_CONTEXT_PROPAGATION="$2"
+      shift 2
+      ;;
+    --obi-resource-attributes)
+      OBI_RESOURCE_ATTRIBUTES="$2"
+      shift 2
+      ;;
     -h|--help)
       HELP=true
       shift # past argument
@@ -103,6 +111,9 @@ if [ "$HELP" = true ] || [ "$EXPORTER" != "mysqld" -a "$EXPORTER" != "mongodb" -
   echo "  --obi-metrics                  Also expose RED metrics on :9090 for the agent to scrape"
   echo "  --obi-traces-endpoint          OTLP gRPC endpoint for traces (default: http://localhost:4317)"
   echo "  --obi-exclude-exe              Regex on executable paths OBI should not instrument"
+  echo "  --obi-context-propagation      disabled | headers (default) | tcp | all"
+  echo "  --obi-resource-attributes      Extra attributes on every span, e.g. team=payments,env=prod"
+  echo "                                 (instance=<hostname> is always added)"
   echo ""
   echo "Example:"
   echo "  sudo ./install-exporter.sh -e mysqld"
@@ -318,7 +329,7 @@ function set_exporter_custom_confs () {
     OBI_TRACES_ENDPOINT=${OBI_TRACES_ENDPOINT:-http://localhost:4317}
 
     OBI_SELF_EXE_REGEX='(^|/)(obi|[^/]*otelcol[^/]*|opsverse-otelcontribcol|opsverse-telemetry-agent|[a-z]+_exporter|nginx-prometheus-exporter|cadvisor)$'
-    OBI_SYSTEM_EXE_REGEX='(^|/)(systemd[^/]*|sshd|containerd[^/]*|dockerd|snapd|chronyd|rsyslogd)$'
+    OBI_SYSTEM_EXE_REGEX='(^|/)(systemd[^/]*|sshd|containerd[^/]*|dockerd|snapd|chronyd|rsyslogd|amzn-guardduty-agent)$'
 
     cat << EOF > /etc/opsverse/exporters/obi/obi-config.yml
 file_format: "1.0"
@@ -376,6 +387,9 @@ EOF
       network:
         capture:
           enabled: false
+      engine:
+        propagation:
+          context_propagation: ${OBI_CONTEXT_PROPAGATION}
 EOF
 
     if [ "$OBI_METRICS" == "true" ]; then
@@ -764,6 +778,7 @@ Description=OpenTelemetry eBPF Instrumentation (OBI)
 [Service]
 User=root
 Environment=OTEL_EBPF_CONFIG_PATH=/etc/opsverse/exporters/obi/obi-config.yml
+Environment=OTEL_RESOURCE_ATTRIBUTES=${OBI_RESOURCE_ATTRS_ENV}
 ExecStart=/usr/local/bin/obi
 Restart=always
 LimitMEMLOCK=infinity
@@ -975,7 +990,7 @@ function set_exporter_sysv () {
 
     if [ "$EXPORTER" == "obi" ]; then
       EXPORTER_CONFIG="/etc/opsverse/exporters/obi/obi-config.yml"
-      EXPORTER_COMMAND="env OTEL_EBPF_CONFIG_PATH=/etc/opsverse/exporters/obi/obi-config.yml /usr/local/bin/obi"
+      EXPORTER_COMMAND="env OTEL_EBPF_CONFIG_PATH=/etc/opsverse/exporters/obi/obi-config.yml OTEL_RESOURCE_ATTRIBUTES=${OBI_RESOURCE_ATTRS_ENV} /usr/local/bin/obi"
       EXPORTER_KILLPROC="obi"
     fi
 
@@ -1261,6 +1276,20 @@ EOF
 }
 
 function obi_preflight () {
+  OBI_CONTEXT_PROPAGATION=${OBI_CONTEXT_PROPAGATION:-headers}
+  case "$OBI_CONTEXT_PROPAGATION" in
+    disabled|headers|tcp|all) ;;
+    *)
+      echo "--obi-context-propagation must be one of disabled, headers, tcp, all. Exiting."
+      exit 1 ;;
+  esac
+
+  if [[ -n "$OBI_RESOURCE_ATTRIBUTES" && ! "$OBI_RESOURCE_ATTRIBUTES" =~ ^[A-Za-z0-9_.-]+=[^,[:space:]\"\']+(,[A-Za-z0-9_.-]+=[^,[:space:]\"\']+)*$ ]]; then
+    echo "--obi-resource-attributes must look like key=value,key2=value2 (no spaces or quotes). Exiting."
+    exit 1
+  fi
+  OBI_RESOURCE_ATTRS_ENV="instance=$(hostname)${OBI_RESOURCE_ATTRIBUTES:+,$OBI_RESOURCE_ATTRIBUTES}"
+
   if [ ! -f /sys/kernel/btf/vmlinux ]; then
     echo "OBI needs a kernel with BTF (/sys/kernel/btf/vmlinux): Linux >= 5.8, or RHEL/CentOS 8.2+. Exiting."
     exit 1
