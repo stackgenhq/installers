@@ -43,7 +43,7 @@ After install, verify: `Invoke-WebRequest http://localhost:12345/-/healthy -UseB
 ```powershell
 .\install-exporter.ps1 -Exporter mssql -ConnectionString "sqlserver://monitor_user:pass@localhost:1433"
 .\install-exporter.ps1 -Exporter nginx
-.\install-exporter.ps1 -Exporter javalogs -LogPath "C:\ServiceA\logs\*.log,C:\ServiceB\logs\*.log"
+.\install-exporter.ps1 -Exporter applogs -Job snaplogic -LogPath "C:\snaplogic\run\log\*.json"
 .\install-exporter.ps1 -Exporter otel -TracesUrl "https://traces.example.com"
 .\install-exporter.ps1 -Exporter collectors -Collectors "iis,dns"
 .\install-exporter.ps1 -Exporter mssql -Remove
@@ -59,10 +59,58 @@ After install, verify: `Invoke-WebRequest http://localhost:12345/-/healthy -UseB
 | `blackbox`  | HTTP/TCP endpoint probing (built-in)                                | - (edit targets in the .alloy file) |
 | `nginx`     | nginx metrics; downloads nginx-prometheus-exporter, runs as scheduled task | - (requires stub_status in nginx) |
 | `jmx`       | JVM metrics; downloads the Prometheus JMX javaagent jar             | - (attach jar to Java services, instructions printed) |
-| `javalogs`  | Tails Java service log files to Loki (files older than 48h skipped) | `-LogPath` (comma-separated for multiple paths) |
+| `applogs`   | Tails application log files to Loki, one `job` label per app (see below) | `-Job` + `-LogPath`, or edit `log-jobs.yaml` |
+| `javalogs`  | Old name of `applogs`; `-Job` defaults to `java-services`           | `-LogPath` |
 | `otel`      | OTLP trace receiver on 127.0.0.1:4317 (gRPC) / 4318 (HTTP)          | `-TracesUrl` |
 | `sysevents` | Ships the Windows "System" event log channel                        | - |
 | `collectors`| Extra windows_exporter collectors on top of the base set            | `-Collectors "iis,dns"` |
+
+## Collect application log files
+
+Log jobs live in one file, `C:\ProgramData\StackGen\ObserveNow\log-jobs.yaml`
+(the Windows equivalent of adding log jobs to the old `agent.yaml`). Each
+entry tails the files matching `path` and labels every line with `job`,
+`host` (automatic) and any extra keys you add:
+
+```yaml
+jobs:
+  - job: snaplogic
+    path: C:\snaplogic\run\log\scheduler_logs.json
+  - job: snaplogic                       # same job, another location
+    path: D:\snaplogic\logs\*.log
+  - job: billing-api
+    path: E:\apps\billing\logs\**\*.log   # ** = include subfolders
+    team: payments                       # extra label
+```
+
+Two ways to manage it - they edit the same file, so mix them freely:
+
+```powershell
+# 1. Edit log-jobs.yaml by hand, then apply it:
+.\install-exporter.ps1 -Exporter applogs
+
+# 2. Or add / replace / remove a job from the command line:
+.\install-exporter.ps1 -Exporter applogs -Job snaplogic -LogPath "C:\snaplogic\run\log\*.json,D:\snaplogic\logs\*.log"
+.\install-exporter.ps1 -Exporter applogs -Job billing-api -LogPath "E:\apps\billing\logs\**\*.log" -Labels "team=payments"
+.\install-exporter.ps1 -Exporter applogs -Job snaplogic -Remove
+.\install-exporter.ps1 -Exporter applogs -Remove     # stop all app logs (log-jobs.yaml is kept)
+```
+
+- `-LogPath` for an existing job replaces that job's paths; other jobs are untouched.
+- Applying validates first. A mistake in the YAML is reported with its line
+  number and the running configuration is kept - a bad edit cannot stop the agent.
+- The YAML is not read live: hand edits take effect when you run
+  `-Exporter applogs`. (`conf.d\applogs.alloy` is generated - do not edit it.)
+- Files not modified in the last 48h are skipped. `host` and `filename` are
+  set automatically and cannot be used as label names.
+- Existing `javalogs` installs are migrated automatically the first time
+  `applogs` (or `javalogs`) runs: their paths become `job: java-services`
+  entries, so existing queries and dashboards keep working and already-read
+  files are not re-sent.
+
+Query: `{job="snaplogic", host="<hostname>"}`
+
+## How components are loaded
 
 Each component is a `<name>.alloy` file in
 `C:\ProgramData\StackGen\ObserveNow\conf.d`. The agent loads every `.alloy`
