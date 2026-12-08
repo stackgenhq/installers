@@ -10,7 +10,7 @@
 
     The base install collects Windows system metrics and Windows event logs
     only. Additional components (mssql, mysql, postgres, redis, kafka,
-    blackbox, nginx, jmx, javalogs) are added on demand with
+    blackbox, nginx, jmx, applogs) are added on demand with
     install-exporter.ps1, which drops a <component>.alloy file into the
     configuration directory:
 

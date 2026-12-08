@@ -6,7 +6,7 @@
 // system metrics and Windows event logs only.
 //
 // Additional components (mssql, mysql, postgres, redis, kafka, blackbox,
-// nginx, jmx, javalogs) are added as separate <component>.alloy files by
+// nginx, jmx, applogs) are added as separate <component>.alloy files by
 // install-exporter.ps1. They forward to the shared remote_write / loki.write
 // components defined at the bottom of this file.
 //
