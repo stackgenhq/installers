@@ -29,6 +29,12 @@
     javalogs is an alias of applogs with -Job defaulting to "java-services";
     existing javalogs installs are migrated into log-jobs.yaml automatically.
 
+    metriclabels stamps custom labels onto Windows host metrics (discovery.relabel
+    windows_exporter) and Application event logs in config.alloy. Labels are
+    stored in C:\ProgramData\StackGen\ObserveNow\metric-labels.yaml. Use -Labels
+    to set/replace, plain -Exporter metriclabels to re-apply a hand-edited YAML,
+    or -Remove to clear custom labels (instance/node/job/host stay).
+
     collectors enables additional windows_exporter collectors (iis, dns, tcp,
     smb, ...) on top of the base set. Re-running with a different -Collectors
     list replaces the previous extras; -Remove reverts to the base set.
@@ -49,6 +55,12 @@
     .\install-exporter.ps1 -Exporter applogs -Job snaplogic -Remove
 
 .EXAMPLE
+    .\install-exporter.ps1 -Exporter metriclabels -Labels "application=snaplogic,envtype=slc-vm"
+
+.EXAMPLE
+    .\install-exporter.ps1 -Exporter metriclabels -Remove
+
+.EXAMPLE
     .\install-exporter.ps1 -Exporter nginx
 
 .EXAMPLE
@@ -61,7 +73,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("mssql", "mysql", "postgres", "redis", "kafka", "blackbox", "nginx", "jmx", "applogs", "javalogs", "otel", "sysevents", "collectors")]
+    [ValidateSet("mssql", "mysql", "postgres", "redis", "kafka", "blackbox", "nginx", "jmx", "applogs", "javalogs", "metriclabels", "otel", "sysevents", "collectors")]
     [string]$Exporter,
 
     # Connection details for mssql/mysql/postgres/redis/kafka. If omitted, a
@@ -77,6 +89,7 @@ param(
     [string]$Job = "",
 
     # applogs: extra labels for -Job, e.g. "team=payments,env=prod".
+    # metriclabels: host metric + windows-events labels, e.g. "application=snaplogic,envtype=slc-vm".
     [string]$Labels = "",
 
     # ObserveNow OTLP endpoint for otel, e.g. https://traces.example.com
@@ -396,6 +409,208 @@ if ($Exporter -eq "applogs") {
             Write-Output ("  job={0}  ({1} path(s))" -f $_.Name, $_.Count)
         }
         Write-Output "Query in ObserveNow Grafana: {job=`"<job>`", host=`"<hostname>`"}"
+    }
+    exit 0
+}
+
+# ---------- metriclabels: custom labels on host metrics + windows-events ----------
+#
+# Stock config.alloy only sets instance/node (and job/host on event logs).
+# This stamps extra labels into:
+#   - discovery.relabel "windows_exporter" rules
+#   - loki.source.windowsevent "application" labels = { ... }
+# State is kept in metric-labels.yaml so -Remove knows which keys to strip,
+# and plain -Exporter metriclabels can re-apply a hand-edited YAML.
+# Re-run installation.ps1 rewrites config.alloy; run metriclabels again after.
+
+if ($Exporter -eq "metriclabels") {
+    $configPath   = Join-Path $confDir "config.alloy"
+    $labelsFile   = Join-Path $dataDir "metric-labels.yaml"
+    $reservedKeys = @("instance", "node", "job", "host", "__address__", "filename")
+
+    if (-not (Test-Path $configPath)) {
+        throw "Base config not found at $configPath. Install the agent first with installation.ps1."
+    }
+
+    function Format-MetricLabelAlloyString([string]$s) {
+        return '"' + ($s -replace '\\', '\\' -replace '"', '\"') + '"'
+    }
+
+    function Read-MetricLabelsYaml([string]$path) {
+        $map = [ordered]@{}
+        if (-not (Test-Path $path)) { return $map }
+        $inLabels = $false
+        foreach ($line in Get-Content $path) {
+            if ($line -match '^\s*#') { continue }
+            if ($line -match '^\s*labels\s*:\s*$') { $inLabels = $true; continue }
+            if (-not $inLabels) { continue }
+            if ($line -match '^\S') { break }
+            if ($line -match '^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$') {
+                $map[$Matches[1]] = $Matches[2].Trim().Trim('"').Trim("'")
+            }
+        }
+        return $map
+    }
+
+    function Write-MetricLabelsYaml([string]$path, $map) {
+        $lines = @(
+            "# StackGen ObserveNow - host metric / windows-events labels",
+            "# Managed by: .\install-exporter.ps1 -Exporter metriclabels",
+            "# Edit by hand then run: .\install-exporter.ps1 -Exporter metriclabels",
+            "labels:"
+        )
+        foreach ($k in $map.Keys) {
+            $lines += "  ${k}: $($map[$k])"
+        }
+        Set-Content -Path $path -Value ($lines -join "`r`n") -Encoding ASCII
+    }
+
+    function Parse-MetricLabelsParam([string]$raw) {
+        $map = [ordered]@{}
+        foreach ($pair in @($raw -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
+            $kv = $pair.Split("=", 2)
+            if ($kv.Count -ne 2 -or -not $kv[0].Trim() -or -not $kv[1].Trim()) {
+                throw "-Labels: '$pair' is not name=value."
+            }
+            $name = $kv[0].Trim()
+            $value = $kv[1].Trim()
+            if ($reservedKeys -contains $name -or $name.StartsWith("__")) {
+                throw "-Labels: '$name' is reserved; set via install hostname / stock config."
+            }
+            if ($map.Contains($name)) {
+                throw "-Labels: '$name' appears twice. A label key can only have one value."
+            }
+            $map[$name] = $value
+        }
+        return $map
+    }
+
+    function Apply-MetricLabelsToConfig([string]$alloyText, $labelMap, [bool]$removeOnly) {
+        $text = $alloyText
+
+        $relabelPattern = '(?s)(discovery\.relabel\s+"windows_exporter"\s*\{)(.*?)(\n\})'
+        $m = [regex]::Match($text, $relabelPattern)
+        if (-not $m.Success) {
+            throw "Could not find discovery.relabel `"windows_exporter`" block in config.alloy"
+        }
+        $blockBody = $m.Groups[2].Value
+
+        foreach ($name in @($labelMap.Keys)) {
+            $blockBody = [regex]::Replace(
+                $blockBody,
+                '(?s)\r?\n\s*rule\s*\{\s*target_label\s*=\s*"' + [regex]::Escape($name) + '"\s*replacement\s*=\s*"[^"]*"\s*\}',
+                ''
+            )
+        }
+
+        if (-not $removeOnly) {
+            foreach ($name in $labelMap.Keys) {
+                $value = $labelMap[$name]
+                $rule = @"
+
+  rule {
+    target_label = $(Format-MetricLabelAlloyString $name)
+    replacement  = $(Format-MetricLabelAlloyString $value)
+  }
+"@
+                $blockBody = $blockBody.TrimEnd() + $rule
+            }
+        }
+
+        $text = $text.Remove($m.Index, $m.Length).Insert(
+            $m.Index,
+            $m.Groups[1].Value + $blockBody + $m.Groups[3].Value
+        )
+
+        $winEvtPattern = '(?s)(loki\.source\.windowsevent\s+"application"\s*\{.*?labels\s*=\s*\{)(.*?)(\n\s*\})'
+        $wm = [regex]::Match($text, $winEvtPattern)
+        if ($wm.Success) {
+            $labelsBody = $wm.Groups[2].Value
+            foreach ($name in @($labelMap.Keys)) {
+                $labelsBody = [regex]::Replace(
+                    $labelsBody,
+                    '(?m)^\s*' + [regex]::Escape($name) + '\s*=\s*"[^"]*"\s*,?\s*\r?\n',
+                    ''
+                )
+            }
+            if (-not $removeOnly) {
+                $labelsBody = $labelsBody.TrimEnd()
+                if ($labelsBody -and -not $labelsBody.TrimEnd().EndsWith(",")) {
+                    $labelsBody = $labelsBody.TrimEnd() + ","
+                }
+                foreach ($name in $labelMap.Keys) {
+                    $value = $labelMap[$name]
+                    $labelsBody += "`r`n    $name = $(Format-MetricLabelAlloyString $value),"
+                }
+                $labelsBody += "`r`n  "
+            }
+            $text = $text.Remove($wm.Index, $wm.Length).Insert(
+                $wm.Index,
+                $wm.Groups[1].Value + $labelsBody + $wm.Groups[3].Value
+            )
+        } else {
+            Write-Warning "windowsevent labels block not found; metrics relabel rules were still updated."
+        }
+
+        return $text
+    }
+
+    $labelMap = [ordered]@{}
+    if ($Remove) {
+        $labelMap = Read-MetricLabelsYaml $labelsFile
+        if ($labelMap.Count -eq 0) {
+            Write-Output "No metric labels configured at $labelsFile; nothing to remove."
+            exit 0
+        }
+    } elseif ($Labels) {
+        $labelMap = Parse-MetricLabelsParam $Labels
+        if ($labelMap.Count -eq 0) { throw "-Labels is empty." }
+    } else {
+        $labelMap = Read-MetricLabelsYaml $labelsFile
+        if ($labelMap.Count -eq 0) {
+            throw "metriclabels requires -Labels `"a=b,c=d`", or a non-empty $labelsFile then: .\install-exporter.ps1 -Exporter metriclabels"
+        }
+        Write-Output "Applying labels from $labelsFile"
+    }
+
+    $original = Get-Content -Path $configPath -Raw
+    $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $backup = Join-Path $confDir "config.alloy.bkup.$timestamp"
+    Copy-Item $configPath $backup
+
+    try {
+        $updated = Apply-MetricLabelsToConfig $original $labelMap -removeOnly:$Remove
+        Set-Content -Path $configPath -Value $updated -Encoding ASCII
+
+        if (Test-Path $alloyBinary) {
+            Write-Output "Validating configuration"
+            & $alloyBinary validate $confDir
+            if ($LASTEXITCODE -ne 0) {
+                Copy-Item $backup $configPath -Force
+                throw "alloy validate failed; restored $configPath from backup."
+            }
+        } else {
+            Write-Warning "Agent binary not found at $alloyBinary; skipping validation."
+        }
+
+        if ($Remove) {
+            if (Test-Path $labelsFile) { Remove-Item $labelsFile -Force }
+            Write-Output "Removed custom metric labels from $configPath"
+            Write-Output "Backup: $backup"
+        } else {
+            Write-MetricLabelsYaml $labelsFile $labelMap
+            $summary = ($labelMap.Keys | ForEach-Object { "$_=$($labelMap[$_])" }) -join ", "
+            Write-Output "Updated $configPath"
+            Write-Output "Wrote $labelsFile"
+            Write-Output "Labels: $summary"
+            Write-Output "Backup: $backup"
+            Write-Output "Query: up{job=`"integrations/windows-exporter`",application=`"<value>`"}"
+        }
+
+        Reload-Agent
+    } catch {
+        if (Test-Path $backup) { Copy-Item $backup $configPath -Force }
+        throw
     }
     exit 0
 }

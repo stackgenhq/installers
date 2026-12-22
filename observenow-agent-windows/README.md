@@ -44,6 +44,7 @@ After install, verify: `Invoke-WebRequest http://localhost:12345/-/healthy -UseB
 .\install-exporter.ps1 -Exporter mssql -ConnectionString "sqlserver://monitor_user:pass@localhost:1433"
 .\install-exporter.ps1 -Exporter nginx
 .\install-exporter.ps1 -Exporter applogs -Job snaplogic -LogPath "C:\snaplogic\run\log\*.json"
+.\install-exporter.ps1 -Exporter metriclabels -Labels "application=snaplogic,envtype=slc-vm"
 .\install-exporter.ps1 -Exporter otel -TracesUrl "https://traces.example.com"
 .\install-exporter.ps1 -Exporter collectors -Collectors "iis,dns"
 .\install-exporter.ps1 -Exporter mssql -Remove
@@ -61,9 +62,27 @@ After install, verify: `Invoke-WebRequest http://localhost:12345/-/healthy -UseB
 | `jmx`       | JVM metrics; downloads the Prometheus JMX javaagent jar             | - (attach jar to Java services, instructions printed) |
 | `applogs`   | Tails application log files to Loki, one `job` label per app (see below) | `-Job` + `-LogPath`, or edit `log-jobs.yaml` |
 | `javalogs`  | Old name of `applogs`; `-Job` defaults to `java-services`           | `-LogPath` |
+| `metriclabels` | Custom labels on Windows host metrics + Application event logs   | `-Labels "a=b,c=d"` |
 | `otel`      | OTLP trace receiver on 127.0.0.1:4317 (gRPC) / 4318 (HTTP)          | `-TracesUrl` |
 | `sysevents` | Ships the Windows "System" event log channel                        | - |
 | `collectors`| Extra windows_exporter collectors on top of the base set            | `-Collectors "iis,dns"` |
+
+## Add labels on host metrics
+
+Stock install only sets `instance` / `node` (from hostname). To add filters like
+`application` or `envtype` on Windows metrics and Application event logs:
+
+```powershell
+.\install-exporter.ps1 -Exporter metriclabels -Labels "application=snaplogic,envtype=slc-vm"
+.\install-exporter.ps1 -Exporter metriclabels -Remove
+```
+
+Labels are stored in `C:\ProgramData\StackGen\ObserveNow\metric-labels.yaml` and
+written into `conf.d\config.alloy` (relabel rules + windowsevent labels). Re-run
+after `installation.ps1` (that file rewrites `config.alloy`). Reserved names
+`instance`, `node`, `job`, `host` cannot be set this way.
+
+Query: `up{job="integrations/windows-exporter", application="snaplogic"}`
 
 ## Collect application log files
 
