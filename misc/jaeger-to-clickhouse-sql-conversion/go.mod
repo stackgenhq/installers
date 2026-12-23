@@ -1,6 +1,6 @@
 module main.go
 
-go 1.25
+go 1.26.0
 
 require github.com/jaegertracing/jaeger v1.37.0
 
